@@ -1,64 +1,81 @@
-import pandas as pd
-import numpy as np
+"""
+Compare models with cross-validation, then test the winner once on held-out data.
+
+    python train_model.py      writes model.joblib and metrics.json
+"""
+
+import json
+from pathlib import Path
+
 import joblib
-
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import LabelEncoder
-from sklearn.linear_model import LinearRegression
+import pandas as pd
+from sklearn.compose import make_column_transformer
+from sklearn.dummy import DummyRegressor
 from sklearn.ensemble import RandomForestRegressor
-from sklearn.metrics import r2_score
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
+from sklearn.model_selection import RepeatedKFold, cross_validate, train_test_split
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-# Load dataset
-df = pd.read_csv("student_data.csv")
+HERE = Path(__file__).resolve().parent
+TARGET = "math score"
+SCORES = ["reading score", "writing score"]
+# race/ethnicity is in the dataset but is deliberately not used. See the README.
+CATEGORIES = ["gender", "parental level of education", "lunch", "test preparation course"]
+FEATURES = CATEGORIES + SCORES
 
-label_encoders = {}
-categorical_cols = df.select_dtypes(include=['object']).columns
+MODELS = {
+    "Mean baseline": DummyRegressor(),
+    "Linear Regression": LinearRegression(),
+    "Random Forest": RandomForestRegressor(n_estimators=200, min_samples_leaf=3, random_state=42, n_jobs=-1),
+}
+SCORING = {"r2": "r2", "rmse": "neg_root_mean_squared_error", "mae": "neg_mean_absolute_error"}
 
-for col in categorical_cols:
-    le = LabelEncoder()
-    df[col] = le.fit_transform(df[col])
-    label_encoders[col] = le
 
-X = df.drop("math score", axis=1)
-y = df["math score"]
+def build_pipeline(model):
+    # Preprocessing lives inside the pipeline, so it is fitted on training folds only.
+    prepare = make_column_transformer(
+        (OneHotEncoder(handle_unknown="error"), CATEGORIES),
+        (StandardScaler(), SCORES),
+    )
+    return make_pipeline(prepare, model)
 
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y, test_size=0.2, random_state=42
-)
 
-# Linear Regression
-linear_model = LinearRegression()
-linear_model.fit(X_train, y_train)
-linear_preds = linear_model.predict(X_test)
-linear_score = r2_score(y_test, linear_preds)
+def train(data_path=HERE / "student_data.csv"):
+    df = pd.read_csv(data_path)
+    X_train, X_test, y_train, y_test = train_test_split(df[FEATURES], df[TARGET], test_size=0.2, random_state=42)
 
-# Random Forest
-rf_model = RandomForestRegressor(n_estimators=100, random_state=42)
-rf_model.fit(X_train, y_train)
-rf_preds = rf_model.predict(X_test)
-rf_score = r2_score(y_test, rf_preds)
+    folds = RepeatedKFold(n_splits=5, n_repeats=3, random_state=42)
+    comparison = {}
+    for name, model in MODELS.items():
+        result = cross_validate(build_pipeline(model), X_train, y_train, cv=folds, scoring=SCORING)
+        comparison[name] = {m: round(float(abs(result[f"test_{m}"].mean())), 3) for m in SCORING}
 
-print("Linear Regression R2:", linear_score)
-print("Random Forest R2:", rf_score)
+    best_name = min(comparison, key=lambda n: comparison[n]["rmse"])
+    best = build_pipeline(MODELS[best_name]).fit(X_train, y_train)
+    predicted = best.predict(X_test)
+    metrics = {
+        "best_model": best_name,
+        "cross_validation": comparison,
+        "test": {
+            "r2": round(float(r2_score(y_test, predicted)), 3),
+            "rmse": round(float(root_mean_squared_error(y_test, predicted)), 3),
+            "mae": round(float(mean_absolute_error(y_test, predicted)), 3),
+            "students": len(y_test),
+        },
+        "options": {c: sorted(df[c].unique().tolist()) for c in CATEGORIES},
+    }
+    return best, metrics
 
-# Save best model
-if rf_score > linear_score:
-    best_model = rf_model
-    best_name = "Random Forest"
-    best_score = rf_score
-else:
-    best_model = linear_model
-    best_name = "Linear Regression"
-    best_score = linear_score
 
-joblib.dump(best_model, "model.pkl")
-joblib.dump(label_encoders, "encoders.pkl")
-joblib.dump({
-    "linear_score": linear_score,
-    "rf_score": rf_score,
-    "best_model": best_name,
-    "best_score": best_score
-}, "metrics.pkl")
+if __name__ == "__main__":
+    model, report = train()
+    joblib.dump(model, HERE / "model.joblib")
+    (HERE / "metrics.json").write_text(json.dumps(report, indent=2))
 
-print("Best model:", best_name)
-print("Best score:", best_score)
+    print(f"{'Cross-validation':<20}{'R2':>8}{'RMSE':>8}{'MAE':>8}")
+    for name, m in report["cross_validation"].items():
+        print(f"{name:<20}{m['r2']:>8.3f}{m['rmse']:>8.2f}{m['mae']:>8.2f}")
+    t = report["test"]
+    print(f"\n{report['best_model']} on {t['students']} held-out students: R2 {t['r2']}, RMSE {t['rmse']}, MAE {t['mae']}")
